@@ -1,0 +1,203 @@
+# Can two of GitHub's machines, one x86 and one ARM, reach each other directly? Test numbers only.
+# Outside service: stun.cloudflare.com, which tells each machine its own public address. It sees no numbers.
+# Started by hand only. At most 6 runs, 5 minutes a machine.
+name: two machines
+on: workflow_dispatch
+permissions:
+  actions: read
+concurrency: two-machines
+jobs:
+  pair:
+    if: github.run_number <= 6 && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { side: x86, other: arm, machine: ubuntu-24.04 }
+          - { side: arm, other: x86, machine: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Start, and ask for the own address
+        run: |
+          mkdir -p w && cat > pair.py <<'PROGRAM'
+          # Can two machines reach each other directly? Test numbers only. Python's own library, nothing else.
+          import sys, os, io, json, time, socket, struct, hashlib, hmac, zipfile, urllib.request, urllib.error
+          ROUNDS, NUMBERS, PART = 100, 1024, 1024
+          SERVICE = ("stun.cloudflare.com", 3478)                     # tells a machine its own public address
+          IV = [0x6A09E667,0xBB67AE85,0x3C6EF372,0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19]
+          MIX = [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]; M32 = 0xFFFFFFFF
+          def squeeze(cv, w, count, size, flags):                     # one BLAKE3 step
+              v = cv + IV[:4] + [count & M32, count >> 32, size, flags]
+              def g(a, b, c, d, x, y):
+                  v[a] = (v[a]+v[b]+x) & M32; t = v[d]^v[a]; v[d] = (t>>16|t<<16) & M32; v[c] = (v[c]+v[d]) & M32; t = v[b]^v[c]; v[b] = (t>>12|t<<20) & M32
+                  v[a] = (v[a]+v[b]+y) & M32; t = v[d]^v[a]; v[d] = (t>>8|t<<24) & M32; v[c] = (v[c]+v[d]) & M32; t = v[b]^v[c]; v[b] = (t>>7|t<<25) & M32
+              for r in range(7):
+                  g(0,4,8,12,w[0],w[1]); g(1,5,9,13,w[2],w[3]); g(2,6,10,14,w[4],w[5]); g(3,7,11,15,w[6],w[7])
+                  g(0,5,10,15,w[8],w[9]); g(1,6,11,12,w[10],w[11]); g(2,7,8,13,w[12],w[13]); g(3,4,9,14,w[14],w[15])
+                  w = [w[i] for i in MIX]
+              return [v[i]^v[i+8] for i in range(8)]
+          def blake3(data):
+              def leaf(b, n, top):
+                  cv = IV; parts = [b[i:i+64] for i in range(0, len(b), 64)] or [b""]
+                  for i, p in enumerate(parts):
+                      last = i == len(parts)-1
+                      cv = squeeze(cv, list(struct.unpack("<16I", p.ljust(64, b"\0"))), n, len(p), (1 if i == 0 else 0) | (2 if last else 0) | (8 if last and top else 0))
+                  return cv
+              def tree(b, n, top):
+                  if len(b) <= 1024: return leaf(b, n, top)
+                  half = 1024
+                  while half*2 < len(b): half *= 2
+                  return squeeze(IV, tree(b[:half], n, False) + tree(b[half:], n + half//1024, False), 0, 64, 4 | (8 if top else 0))
+              return struct.pack("<8I", *tree(data, 0, True))
+          def piece(role, n):                                         # 1,024 test numbers, different for each round and side
+              x = (n+1) * (3 if role == "x86" else 5); out = []
+              for _ in range(NUMBERS): x = (x*6364136223846793005 + 1442695040888963407) % 2**64; out.append(x)
+              return struct.pack("<%dQ" % NUMBERS, *out)
+          def own_address(s):                                         # one question to the address service
+              ask = os.urandom(12); host = socket.gethostbyname(SERVICE[0])
+              for _ in range(10):
+                  s.sendto(struct.pack(">HHI", 1, 0, 0x2112A442) + ask, (host, SERVICE[1])); s.settimeout(1)
+                  try: d, frm = s.recvfrom(2048)
+                  except (socket.timeout, ConnectionError): continue
+                  if len(d) < 20 or frm[0] != host or d[8:20] != ask: continue
+                  i = 20
+                  while i+4 <= len(d):
+                      kind, size = struct.unpack(">HH", d[i:i+4]); v = d[i+4:i+4+size]
+                      if kind == 0x20 and size >= 8: return socket.inet_ntoa(bytes(a^b for a, b in zip(v[4:8], b"\x21\x12\xa4\x42"))), struct.unpack(">H", v[2:4])[0] ^ 0x2112
+                      i += 4 + size + (-size) % 4
+              return None
+          def talk(role, folder, find=own_address, wait=100, reach=40, limit=60):
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 0)); out = {"side": role, "direct": False}
+              def done(why=None):
+                  if why: out["why"] = why
+                  open(folder + "/result.tmp", "w").write(json.dumps(out)); os.replace(folder + "/result.tmp", folder + "/result.json"); return out
+              me = find(s)
+              if not me: return done("the address service gave no answer")
+              half = os.urandom(32).hex(); open(folder + "/mine.tmp", "w").write(json.dumps({"at": me, "half": half})); os.replace(folder + "/mine.tmp", folder + "/mine.json")
+              t = time.perf_counter(); fresh = t; other = folder + "/theirs.json"
+              while not os.path.exists(other):
+                  if time.perf_counter() - t > wait: return done("the other side's file did not come")
+                  if time.perf_counter() - fresh > 10:
+                      fresh = time.perf_counter(); again = find(s)
+                      if again and tuple(again) != tuple(me): return done("the public address changed while waiting")
+                  time.sleep(0.2)
+              them = json.load(open(other)); peer = (them["at"][0], int(them["at"][1])); a, b = (half, them["half"]) if role == "x86" else (them["half"], half)
+              key = hashlib.sha256(b"two machines" + bytes.fromhex(a) + bytes.fromhex(b)).digest()
+              def send(kind, n=0, part=0, held=0, name=bytes(32), body=b""):
+                  m = struct.pack(">BBIBI", ord("T"), kind, n, part, held) + name + body
+                  try: s.sendto(m + hmac.new(key, m, hashlib.sha256).digest()[:16], peer)
+                  except OSError: pass
+              def take(timeout):
+                  s.settimeout(max(timeout, 0.001))
+                  try: d, frm = s.recvfrom(4096)
+                  except (socket.timeout, OSError): return None
+                  if len(d) < 59 or frm != peer or not hmac.compare_digest(hmac.new(key, d[:-16], hashlib.sha256).digest()[:16], d[-16:]): return None
+                  _, kind, n, part, held = struct.unpack(">BBIBI", d[:11]); return kind, n, part, held, d[11:43], d[43:-16]
+              HELLO, HEARD, DATA, BYE = 1, 2, 3, 4; heard = False; t = time.perf_counter()
+              mine = [piece(role, n) for n in range(ROUNDS)]; names = [blake3(p) for p in mine]
+              foe = "arm" if role == "x86" else "x86"; want = [piece(foe, n) for n in range(ROUNDS)]
+              t = time.perf_counter()
+              while time.perf_counter() - t < reach and not heard:
+                  send(HELLO); m = take(0.1)
+                  if m: heard = True; [send(HEARD) for _ in range(5)]
+              if not heard: return done("no direct packet came in %d seconds" % reach)
+              out.update(direct=True, sent=0, received_right=0, refused=0, resent=0)
+              planted = [50, 53, 56] if role == "x86" else [60, 63, 66]
+              def give(n, held=0):
+                  body = mine[n]
+                  if n in planted: planted.remove(n); body = bytes([body[0]^1]) + body[1:]   # one wrong byte, the first time
+                  for i in range(0, len(body), PART): send(DATA, n, i//PART, held, names[n], body[i:i+PART])
+                  out["sent"] += 1
+              parts = {}
+              def get(until):                                         # a whole checked piece, or nothing
+                  while time.perf_counter() < until:
+                      m = take(until - time.perf_counter())
+                      if not m: continue
+                      if m[0] == HELLO: send(HEARD)
+                      if m[0] == BYE: return "bye"
+                      if m[0] != DATA: continue
+                      box = parts.setdefault(m[1], {}); box[m[2]] = m[5]
+                      if len(box) == NUMBERS*8//PART:
+                          at = time.perf_counter(); body = b"".join(box[i] for i in sorted(box)); parts.pop(m[1])
+                          if blake3(body) != m[4]: out["refused"] += 1; continue
+                          return m[1], body, m[3], at
+                  return None
+              start = time.perf_counter(); times = []
+              if role == "x86":
+                  for n in range(ROUNDS):
+                      t0 = time.perf_counter(); give(n); clean = True
+                      while True:
+                          if time.perf_counter() - start > limit: return done("stopped by its own time limit at round %d" % n)
+                          r = get(time.perf_counter() + 0.6)
+                          if r and r != "bye" and r[0] == n: break
+                          if not r: out["resent"] += 1; clean = False; give(n)
+                      out["received_right"] += r[1] == want[n]
+                      if clean and n not in (50, 53, 56, 60, 63, 66): times.append((r[3] - t0 - r[2]/1e6) / 2)
+                  [send(BYE) for _ in range(10)]
+                  times.sort(); out["ms_middle"], out["ms_longest"], out["rounds_timed"] = round(times[len(times)//2]*1e3, 2) if times else None, round(times[-1]*1e3, 2) if times else None, len(times)
+              else:
+                  last = -1; quiet = time.perf_counter()
+                  while time.perf_counter() - start < limit and time.perf_counter() - quiet < 15:
+                      r = get(time.perf_counter() + 1)
+                      if r == "bye": break
+                      if not r: continue
+                      quiet = time.perf_counter()
+                      if r[0] == last + 1: last += 1; out["received_right"] += r[1] == want[last]
+                      if r[0] == last: give(last, int((time.perf_counter() - r[3])*1e6))
+              out["all_right"] = out["received_right"] == ROUNDS and out["refused"] >= 1
+              return done()
+          class Stay(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *a): return None
+          def fetch(name, to, wait=100):                              # a file kept by this same run
+              head = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}; base = "%s/repos/%s/actions" % (os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"])
+              t = time.perf_counter(); looks = 0
+              while time.perf_counter() - t < wait:
+                  looks += 1
+                  with urllib.request.urlopen(urllib.request.Request("%s/runs/%s/artifacts?name=%s" % (base, os.environ["GITHUB_RUN_ID"], name), headers=head), timeout=20) as r: found = json.load(r)["artifacts"]
+                  if found:
+                      try: urllib.request.build_opener(Stay).open(urllib.request.Request("%s/artifacts/%d/zip" % (base, found[0]["id"]), headers=head), timeout=20); raise SystemExit("no address for the file")
+                      except urllib.error.HTTPError as e:
+                          if e.code != 302: raise
+                          where = e.headers["Location"]
+                      z = zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(where, timeout=20).read())); open(to + ".tmp", "wb").write(z.read(z.namelist()[0])); os.replace(to + ".tmp", to); return looks
+                  time.sleep(1)
+              raise SystemExit("the file %s did not come" % name)
+          if __name__ == "__main__":
+              what = sys.argv[1]
+              assert blake3(b"").hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+              if what == "talk": talk(sys.argv[2], sys.argv[3])
+              elif what == "fetch": print("found after %d looks" % fetch(sys.argv[2], sys.argv[3]))
+              elif what == "await":                                   # until a file is there
+                  t = time.perf_counter()
+                  while not os.path.exists(sys.argv[2]) and time.perf_counter() - t < float(sys.argv[3]): time.sleep(0.2)
+                  print("there" if os.path.exists(sys.argv[2]) else "not there")
+                  if sys.argv[2].endswith("result.json"): print(open(sys.argv[2]).read() if os.path.exists(sys.argv[2]) else "no result")
+          PROGRAM
+          uname -m; grep -m1 -E "model name|CPU part" /proc/cpuinfo
+          nohup env -u GH_TOKEN python3 pair.py talk ${{ matrix.side }} w > w/log.txt 2>&1 &
+          python3 pair.py await w/mine.json 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: "at-${{ matrix.side }}", path: w/mine.json, retention-days: 1, if-no-files-found: error }
+      - name: Read the other side's address, then talk
+        run: |
+          python3 pair.py fetch at-${{ matrix.other }} w/theirs.json
+          python3 pair.py await w/result.json 110; cat w/log.txt
+      - name: x86 notes the time before it hands over a file
+        if: matrix.side == 'x86'
+        run: date +%s%N > w/before
+      - if: matrix.side == 'x86'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: ping, path: w/before, retention-days: 1 }
+      - if: matrix.side == 'arm'
+        run: python3 pair.py fetch ping w/ping
+      - if: matrix.side == 'arm'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: pong, path: w/ping, retention-days: 1 }
+      - name: Time for a file through GitHub, there and back
+        if: matrix.side == 'x86'
+        run: |
+          python3 pair.py fetch pong w/pong
+          echo "one way, half of there and back: $(( ($(date +%s%N) - $(cat w/before)) / 2000000 )) ms"
